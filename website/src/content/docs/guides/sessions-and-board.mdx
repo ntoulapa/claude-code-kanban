@@ -24,7 +24,7 @@ A pulse on the card means the session log changed in the last 10 seconds or agen
 The **Active** filter keeps a session when one of these is true:
 
 - It runs in the embedded terminal.
-- It has pending tasks or tasks in progress.
+- It has pending tasks or tasks in progress. This also holds for a task list whose transcript Claude Code has deleted.
 - It has running agents.
 - It waits for your answer.
 - Claude wrote to its log in the last 5 minutes and the session is not idle.
@@ -126,6 +126,10 @@ The board has two view modes:
 
 - **Single session.** Click a session card. You can add, edit, move and delete tasks.
 - **Project view.** Click the project view button on a project header. The board shows the tasks of all sessions in that project. Task Details is read-only here. You cannot edit or delete a task.
+
+A project header shows only while one of the project's sessions is in the list. The project picker (<kbd>Shift+P</kbd>) opens the project view of any project: click the project view button on a row, or press <kbd>Shift+Enter</kbd>. When the list has no session, it shows a button that opens the project view of the filtered project, or the picker when the filter names no single project.
+
+A task list keeps its project after Claude Code deletes the session's transcript, so its tasks stay in the project view. For a list that lost its transcript before the board saw it, right-click its card and select **Assign to project…**. The card shows only when the project filter is cleared, because it has no project yet.
 
 In project view, each task id starts with the first 4 characters of its task folder, so ids from different sessions do not clash.
 

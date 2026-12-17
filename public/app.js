@@ -166,6 +166,9 @@ let msgUserScrolledUp = false;
 const MSG_MAX_LOADED = 200;
 let currentProjectPath = null;
 let currentProjectSessionIds = [];
+// The task dirs behind the project view's cards. A task update names its dir, and the Active
+// filter can leave none of the project's sessions loaded, so the session ids alone miss it.
+let currentProjectTaskDirs = [];
 // Session id -> dismissed-at. Kept for a day: past that the session has usually gone stale,
 // and a reload (the hub reloads this page on a config-dir switch) must not bring it back.
 const DISMISSED_KEY = 'dismissed-sessions';
@@ -955,6 +958,7 @@ async function fetchProjectView(projectPath) {
     Promise.all(activeSessionIds.map((id) => getJson(apiPath`/api/sessions/${id}/agents`, { agents: [] }))),
   ]);
   currentTasks = tasksResult;
+  currentProjectTaskDirs = [...new Set(tasksResult.map((t) => t._taskDir).filter(Boolean))];
   const seen = new Set();
   currentAgents = [];
   const mergedColors = {};
@@ -4383,13 +4387,12 @@ function getFilteredSessions({ zen = false } = {}) {
     const activeSessionIds = new Set();
     filteredSessions = filteredSessions.filter((s) => {
       if (dismissedSessionIds.has(s.id)) return false;
+      // The same rule as the server's `active`; open tasks count without a transcript too.
+      const open = !s.sharedTaskList && (s.pending > 0 || s.inProgress > 0);
       const isActive =
         runningTerminals.has(s.id) ||
-        (s.hasMessages &&
-          ((!s.sharedTaskList && (s.pending > 0 || s.inProgress > 0)) ||
-            s.hasActiveAgents ||
-            s.hasWaitingForUser ||
-            s.hasRecentActivity));
+        (!s.jsonlPath && open) ||
+        (s.hasMessages && (open || s.hasActiveAgents || s.hasWaitingForUser || s.hasRecentActivity));
       if (isActive) activeSessionIds.add(s.id);
       return isActive;
     });
@@ -4738,10 +4741,15 @@ function renderSessions() {
       emptyMsg = 'No active sessions';
       emptyHint = 'Select "All Sessions" to see all';
     }
+    // A project's board needs no listed session, and this is where the user has none. An exact
+    // project filter names the board; any other filter leaves the choice to the picker.
+    const boardPath = !searchQuery && filterProject && isExactProjectFilter(filterProject) ? filterProject : '';
+    const boardLabel = boardPath ? `Open the ${escapeHtml(pathBasename(boardPath))} board` : 'Open a project board';
     sessionsList.innerHTML = `
           <div style="padding: 24px 12px; text-align: center; color: var(--text-muted); font-size: 12px;">
             <p>${emptyMsg}</p>
             <p style="margin-top: 8px; font-size: 11px;">${emptyHint}</p>
+            <button type="button" class="pf-recent empty-board-btn" style="margin-top: 12px;" data-project-path="${escapeHtml(boardPath)}" title="All tasks of a project on one board">${boardLabel}</button>
           </div>
         ${outsideHtml}`;
     return;
@@ -4808,7 +4816,7 @@ function renderSessions() {
               ${terminalAvailable() ? `<span class="project-new-btn" data-project-path="${escapedPath}" title="New session in ${escapeHtml(folderName)}">${PLUS_SVG}</span>` : ''}
               ${headerPadBtnHtml(_projectScratchpadKey(projectPath), folderName)}
               <span class="project-view-btn" data-project-path="${escapedPath}" title="Open project view — combined tasks from all sessions">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                ${PROJECT_VIEW_SVG}
               </span>
               ${countHtml(projectSessions)}
             </div>
@@ -5085,7 +5093,9 @@ function renderProjectView() {
   const folderName = currentProjectPath ? currentProjectPath.split(/[/\\]/).pop() : 'Project';
   sessionTitle.textContent = folderName;
 
-  const metaParts = [`${currentProjectSessionIds.length} sessions`, `${currentTasks.length} tasks`];
+  // Only loaded sessions are counted, and the Active filter can load none of a project's.
+  const metaParts = [`${currentTasks.length} tasks`];
+  if (currentProjectSessionIds.length) metaParts.unshift(`${currentProjectSessionIds.length} sessions`);
   if (currentProjectPath) metaParts.push(currentProjectPath);
   sessionMeta.textContent = metaParts.join(' · ');
 
@@ -6862,6 +6872,12 @@ function sgOpenMenu(x, y, kind, ref) {
   (first || menu.querySelector(safe))?.focus();
 }
 
+// A session's own task list whose transcript is gone: the project is the board's to keep
+// (`lib/task-projects.js`), so the user may set it. With a transcript the project comes from there.
+function canAssignProject(s) {
+  return !!s && !s.jsonlPath && !!s.tasksDir && !s.sharedTaskList && (!s.project || !!s.projectRemembered);
+}
+
 function sgFillItemMenu(menu, kind, ref) {
   const current = sgGroupOf(kind, ref);
   const label = kind === 'project' ? 'project' : 'session';
@@ -6869,7 +6885,8 @@ function sgFillItemMenu(menu, kind, ref) {
   const canFork = kind === 'session' && !!forkableSession(ref);
   const canEnd = kind === 'session' && runningTerminals.has(ref);
   const canShell = kind === 'session' && terminalAvailable() && !!getSessionBaseDir(ref);
-  const marker = kind === 'session' ? sessions.find((s) => s.id === ref)?.nest : null;
+  const session = kind === 'session' ? sessions.find((s) => s.id === ref) : null;
+  const marker = session?.nest;
   const nestItem = marker?.child
     ? '<button class="sg-menu-item" role="menuitem" data-sg-action="unnest">Unnest</button>'
     : marker?.parent && sessions.some((s) => s.id === marker.parent)
@@ -6885,6 +6902,9 @@ function sgFillItemMenu(menu, kind, ref) {
       : '') +
     (canEnd
       ? '<button class="sg-menu-item" role="menuitem" data-sg-action="end" title="Alt+Shift+`">End terminal</button>'
+      : '') +
+    (canAssignProject(session)
+      ? `<button class="sg-menu-item" role="menuitem" data-sg-action="project" title="This task list has no transcript, so the board cannot tell its project">${session.project ? 'Change project…' : 'Assign to project…'}</button>`
       : '');
   menu.setAttribute('aria-label', actions ? 'Session actions' : `Move ${label} to group`);
   menu.innerHTML = `
@@ -7004,6 +7024,7 @@ document.addEventListener('click', (e) => {
   if (item.dataset.sgAction === 'fork') return forkSession(sgRef);
   if (item.dataset.sgAction === 'end') return closeTerminalSession(sgRef);
   if (item.dataset.sgAction === 'shell') return openShellForSession(sgRef);
+  if (item.dataset.sgAction === 'project') return openProjectPicker(sgRef);
   if (item.dataset.sgAction === 'unnest' || item.dataset.sgAction === 'nest') {
     setNestChild(sgRef, item.dataset.sgAction === 'nest');
     return renderSessions();
@@ -12056,7 +12077,10 @@ function setupEventSource() {
           if (skipOffScreen()) return;
           await fetchSessions().catch((err) => console.error('[SSE] fetchSessions failed:', err));
           if (viewMode === 'project' && currentProjectPath) {
-            const hasUpdate = currentProjectSessionIds.some((id) => pendingTaskSessionIds.has(id));
+            const hasUpdate =
+              currentProjectSessionIds.some((id) => pendingTaskSessionIds.has(id)) ||
+              currentProjectTaskDirs.some((id) => pendingTaskSessionIds.has(id)) ||
+              sessions.some((s) => s.project === currentProjectPath && pendingTaskSessionIds.has(s.id));
             if (hasUpdate) fetchProjectView(currentProjectPath);
           } else if (currentSessionId && pendingTaskSessionIds.has(currentSessionId)) {
             fetchTasks(currentSessionId);
@@ -12086,6 +12110,10 @@ function setupEventSource() {
 
       if (data.type === 'dispatch-update') onDispatchUpdate();
 
+      if (data.type === 'tasklist:assigned') {
+        fetchSessions(false).catch((err) => console.error('[SSE] fetchSessions failed:', err));
+        if (viewMode === 'project' && currentProjectPath) fetchProjectView(currentProjectPath);
+      }
       if (data.type === 'show:posted') onShowPosted(data);
 
       if (data.type === 'show:cleared') onShowCleared(data);
@@ -13678,6 +13706,14 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const emptyBoardBtn = e.target.closest('.empty-board-btn');
+  if (emptyBoardBtn) {
+    e.stopPropagation();
+    if (emptyBoardBtn.dataset.projectPath) fetchProjectView(emptyBoardBtn.dataset.projectPath);
+    else openProjectPicker();
+    return;
+  }
+
   const projectBtn = e.target.closest('.project-view-btn');
   if (projectBtn) {
     e.stopPropagation();
@@ -14784,9 +14820,15 @@ let ppRows = [];
 let ppIdx = 0;
 let ppSource = null;
 let ppRecentOnly = false;
+// A session id while the picker assigns a project to that session's task list instead of filtering.
+let ppAssignFor = null;
 
-async function openProjectPicker() {
+async function openProjectPicker(assignFor = null) {
+  ppAssignFor = typeof assignFor === 'string' ? assignFor : null;
   const input = document.getElementById('project-picker-input');
+  input.placeholder = ppAssignFor ? 'Assign to project...' : 'Filter by project...';
+  document.getElementById('pp-enter-label').textContent = ppAssignFor ? 'assign' : 'filter';
+  document.getElementById('pp-reset-hint').style.display = ppAssignFor ? 'none' : '';
   input.value = '';
   renderProjectPicker();
   document.getElementById('project-picker-modal').classList.add('visible');
@@ -14830,13 +14872,15 @@ function renderProjectPicker() {
     list.innerHTML = `<div class="sp-empty">${ppSource ? empty : 'Loading projects…'}</div>`;
     return;
   }
-  const current = filterProject && normalizeProjectPath(filterProject);
+  const marked = ppAssignFor ? sessions.find((s) => s.id === ppAssignFor)?.project : filterProject;
+  const current = marked && normalizeProjectPath(marked);
   list.innerHTML = ppRows
     .map((p, i) => {
       return `<button class="sp-row${p.norm === current ? ' current' : ''}${recentProjects.has(p.path) ? ' recent' : ''}" data-idx="${i}">
         <span class="sp-name">${escapeHtml(pathBasename(p.path))}</span>
         <span class="sp-project">${escapeHtml(p.path)}</span>
         ${p.modifiedAt ? `<span class="sp-time">${formatDate(p.modifiedAt)}</span>` : ''}
+        <span class="sp-board-btn" title="Open project view — combined tasks from all sessions (Shift+Enter)">${PROJECT_VIEW_SVG}</span>
       </button>`;
     })
     .join('');
@@ -14856,7 +14900,27 @@ function ppSelect(idx) {
 function ppApply(idx) {
   const row = ppRows[idx];
   if (!row) return;
+  if (ppAssignFor) return ppAssign(ppAssignFor, row.path);
   ppSetFilters(row.path, ppRecentOnly ? 'active' : 'all');
+}
+
+async function ppAssign(sessionId, project) {
+  closeProjectPicker();
+  try {
+    const res = await api(apiPath`/api/task-lists/${sessionId}/project`, { method: 'PUT', body: { project } });
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `HTTP ${res.status}`);
+    showToast(`Assigned to ${pathBasename(project)}`);
+  } catch (e) {
+    showToast(`Could not assign the project: ${e.message}`, 'error');
+  }
+}
+
+// The one way to a project's board that needs none of its sessions in the sidebar.
+function ppOpenBoard(idx) {
+  const row = ppRows[idx];
+  if (!row) return;
+  closeProjectPicker();
+  fetchProjectView(row.path);
 }
 
 function initProjectPicker() {
@@ -14866,18 +14930,21 @@ function initProjectPicker() {
     if (e.key === 'Escape') closeProjectPicker();
     else if (matchKey(e, 'ArrowDown') || comboIs(e, 'ctrl+n', 'ctrl+shift+n')) ppSelect(ppIdx + 1);
     else if (matchKey(e, 'ArrowUp') || comboIs(e, 'ctrl+p')) ppSelect(ppIdx - 1);
-    else if (e.key === 'Enter') ppApply(ppIdx);
+    else if (e.key === 'Enter') e.shiftKey ? ppOpenBoard(ppIdx) : ppApply(ppIdx);
     else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyR') {
       if (!e.repeat) ppToggleRecentOnly();
-    } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyC')
-      ppSetFilters(FILTER_DEFAULTS.project, FILTER_DEFAULTS.session);
-    else return;
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyC') {
+      // Resets the filters, which is not what an assignment asked for.
+      if (!ppAssignFor) ppSetFilters(FILTER_DEFAULTS.project, FILTER_DEFAULTS.session);
+    } else return;
     e.preventDefault();
     e.stopPropagation();
   });
   document.getElementById('project-picker-list').addEventListener('click', (e) => {
     const row = e.target.closest('.sp-row');
-    if (row) ppApply(Number(row.dataset.idx));
+    if (!row) return;
+    if (e.target.closest('.sp-board-btn')) ppOpenBoard(Number(row.dataset.idx));
+    else ppApply(Number(row.dataset.idx));
   });
   // Vimium's Escape only blurs the input; see initSessionPicker.
   const modal = document.getElementById('project-picker-modal');
@@ -20468,6 +20535,8 @@ const NEW_WORKTREE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const NS_MAX_MATCHES = 8;
 const PLUS_SVG =
   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+const PROJECT_VIEW_SVG =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>';
 const FOLDER_SVG =
   '<svg class="sg-project-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><title>Project</title><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
 const newSpecs = new Map();

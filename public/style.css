@@ -2895,7 +2895,8 @@ body.booting .boot-splash {
   margin-top: 8px;
 }
 
-.edit-actions button {
+.edit-actions button,
+.label-add .edit-save {
   padding: 6px 14px;
   border: none;
   border-radius: 4px;
@@ -10454,6 +10455,20 @@ select.form-input option:checked {
 .sp-time {
   min-width: 62px;
   text-align: right;
+}
+
+.sp-board-btn {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+
+.sp-board-btn:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
 }
 
 .sp-empty {

@@ -73,6 +73,7 @@ const { createSessionPinStore } = require('./lib/session-pins');
 const { stampedJsonFile } = require('./lib/stamped-json-file');
 const { ownerLinks, moveRecipients } = require('./lib/owner-routing');
 const { sanitizeLabels } = require('./lib/task-labels');
+const { createTaskProjectStore } = require('./lib/task-projects');
 const { parseReviewSource, parseActionBody, formatActionMarkdown } = require('./lib/preview-action');
 const { createDispatchedStore, scanTranscripts, pruneSessionDirs, pruneContextStatus, pruneTaskMaps, retentionMs } = require('./lib/retention');
 const { freshRateLimits } = require('./lib/rate-limits');
@@ -132,6 +133,7 @@ const LINKED_DOCS_FILE = path.join(CCK_DIR, 'linked-docs.json');
 const PANES_FILE = path.join(CCK_DIR, 'panes.json');
 const ADDONS_FILE = path.join(CCK_DIR, 'addons.json');
 const SERVER_INFO_FILE = path.join(CCK_DIR, 'server.json');
+const TASK_PROJECTS_FILE = path.join(CCK_DIR, 'task-projects.json');
 const TERMINAL_TOKENS_DIR = path.join(CCK_DIR, 'terminal-tokens');
 const SESSION_CACHE_FILE = path.join(CCK_DIR, 'session-cache.json');
 // Every board on a config dir rewrites the whole file, so a test board points this elsewhere.
@@ -198,6 +200,7 @@ const jsonFile = (file) => ({
 });
 
 const sessionPins = createSessionPinStore(stampedJsonFile(PINS_FILE, writeJsonAtomic));
+const taskProjects = createTaskProjectStore(stampedJsonFile(TASK_PROJECTS_FILE, writeJsonAtomic));
 
 // Port discovery for out-of-process helpers (the plugin's doorbell mod, the CLI).
 // The pid rides along so a reader can tell a live server from a file left behind by
@@ -1281,6 +1284,8 @@ app.get('/api/sessions', async (req, res) => {
     // First, add sessions that have tasks directories
     if (existsSync(TASKS_DIR)) {
       const entries = readdirSync(TASKS_DIR, { withFileTypes: true });
+      // Another board on the same config dir may have written an assignment: one stat.
+      taskProjects.reload();
 
       for (const entry of entries) {
         if (entry.isDirectory() && isUUID(entry.name)) {
@@ -1289,7 +1294,18 @@ app.get('/api/sessions', async (req, res) => {
           const { taskCount, completed, inProgress, pending, newestTaskMtime } = getTaskCounts(sessionPath);
 
           // Get metadata for this session
-          const meta = metadata[entry.name] || {};
+          let meta = metadata[entry.name] || {};
+          // The transcript is the only place a session's project is written. Keep it for the task
+          // list, which outlives the transcript, and fill it in once the transcript is gone.
+          let projectRemembered = false;
+          if (meta.project) taskProjects.remember(entry.name, meta.project);
+          else if (!meta.jsonlPath) {
+            const kept = taskProjects.get(entry.name);
+            if (kept) {
+              meta = { ...meta, project: kept };
+              projectRemembered = true;
+            }
+          }
 
           const logStat = getSessionLogStat(meta);
           const logMtime = logStat.mtime;
@@ -1304,12 +1320,13 @@ app.get('/api/sessions', async (req, res) => {
           // Cheap-probe: when filter=active, skip expensive enrichment for inactive non-pinned sessions.
           // Mirrors the post-filter predicate using only signals already computed above.
           if (activeFilter && !pinnedIds.has(entry.name) && !terminalIds.has(entry.name)) {
-            const cheaplyActive = logStat.hasMessages && (
+            const open = pending > 0 || inProgress > 0;
+            const cheaplyActive = (!meta.jsonlPath && open) || (logStat.hasMessages && (
               hasVisibleLogActivity(entry.name, logAge)
               || agentStatus.hasActive
               || !!agentStatus.waitingForUser
-              || (pending > 0 || inProgress > 0)
-            );
+              || open
+            ));
             if (!cheaplyActive) continue;
           }
 
@@ -1337,10 +1354,12 @@ app.get('/api/sessions', async (req, res) => {
             hasWaitingForUser: !!agentStatus.waitingForUser,
             unread: agentStatus.unread,
             tasksDir: sessionPath,
+            ...(projectRemembered && { projectRemembered: true }),
             ...planInfo
           }));
         }
       }
+      try { taskProjects.flush(); } catch (e) { console.error('Failed to write task-projects.json:', e.message); }
 
       // Process custom task lists (non-UUID directories mapped via _task-maps)
       const { listToSessions } = loadAllTaskMaps();
@@ -1606,12 +1625,15 @@ app.get('/api/sessions', async (req, res) => {
     // The sidebar's Active rule (getFilteredSessions in public/app.js); the CLI reads `active`
     // instead of keeping its own copy. Pinned IDs bypass the filter.
     for (const [id, s] of sessionsMap) {
-      s.active = terminalIds.has(id) || !!(s.hasMessages && (
-        (!s.sharedTaskList && (s.pending > 0 || s.inProgress > 0))
+      // Open tasks count without a transcript too: the list is still work to do after Claude Code
+      // deleted the transcript, and nothing else would ever show it under Active.
+      const open = !s.sharedTaskList && (s.pending > 0 || s.inProgress > 0);
+      s.active = terminalIds.has(id) || !!((!s.jsonlPath && open) || (s.hasMessages && (
+        open
         || s.hasActiveAgents
         || s.hasWaitingForUser
         || s.hasRecentActivity
-      ));
+      )));
       if (activeFilter && !s.active && !pinnedIds.has(id)) sessionsMap.delete(id);
     }
 
@@ -1771,6 +1793,29 @@ app.get('/api/projects', (_req, res) => {
   res.json(projects);
 });
 
+// #region TASK_PROJECTS
+// The user assigns a project to a session's task list whose transcript is gone (`project: null`
+// takes it away). A list with a transcript takes its project from there, so it is refused.
+app.put('/api/task-lists/:id/project', (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isUUID(id) || !existsSync(path.join(TASKS_DIR, id))) return res.status(404).json({ error: 'No such task list' });
+    if (sessionMetaFor(id)?.project) return res.status(409).json({ error: 'This session has a transcript; its project comes from there' });
+    const project = req.body?.project ?? null;
+    if (project !== null) {
+      const known = new Set();
+      for (const p of projectActivity().keys()) known.add(p).add(worktrees.resolve(p)?.repo || p);
+      if (!known.has(project)) return res.status(400).json({ error: 'Unknown project' });
+    }
+    taskProjects.assign(id, project);
+    broadcast({ type: 'tasklist:assigned', id, project });
+    res.json({ success: true, id, project });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+// #endregion
+
 const ownerRoutingInputs = () => ({
   dispatched,
   listToSessions: loadAllTaskMaps().listToSessions,
@@ -1815,6 +1860,11 @@ app.get('/api/projects/:encodedPath/tasks', async (req, res) => {
         .filter(([, m]) => m.project === projectPath)
         .map(([id]) => taskDirFor(id)),
     );
+    // Lists whose transcript is gone: the project the board remembered or the user assigned.
+    taskProjects.reload();
+    for (const id of taskProjects.listsOf(projectPath)) {
+      if (!metadata[id]?.project) taskDirs.add(taskDirFor(id));
+    }
 
     const tasks = [];
     for (const dir of taskDirs) {
@@ -5183,6 +5233,10 @@ async function runRetention() {
     const wts = worktrees.prune(scan?.dirs);
     const taskMaps = await pruneTaskMaps(TASK_MAPS_DIR, opts);
     const grouped = expireGroupMembers(scan?.ids);
+    let taskDirNames = null;
+    try { taskDirNames = new Set(await fs.readdir(TASKS_DIR)); } catch (_) { /* no listing: prune nothing */ }
+    const listProjects = taskProjects.prune(taskDirNames);
+    if (listProjects) console.log(`[retention] removed ${listProjects} task-list projects`);
     if (markers || forkMarkers || layouts || addonSessions || reviews || attachments || shows || contexts || wts || taskMaps || grouped.members) {
       console.log(`[retention] removed ${markers} dispatch markers, ${forkMarkers} fork markers, ${layouts} pane layouts, ${addonSessions} add-on sessions, ${reviews} reviews, ${attachments} attachments, ${shows} show files, ${contexts} context status files, ${wts} worktrees, ${taskMaps} task-list mappings, ${grouped.members} group members, ${grouped.groups} groups`);
     }
