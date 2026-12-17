@@ -5144,6 +5144,33 @@ function renderTaskChips(chips) {
     .join('');
 }
 
+// A card's labels are metadata.labels = [{name, color}], set in the detail panel (wireLabelEditor)
+// through the labels field of PUT /api/tasks/:sessionId/:taskId. A tool outside cck can write the
+// file too, and the color lands in a style attribute, so only #rrggbb is used as written.
+function taskLabels(task) {
+  const labels = task.metadata?.labels;
+  if (!Array.isArray(labels)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const l of labels) {
+    const name = typeof l?.name === 'string' ? l.name.trim().slice(0, 32) : '';
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    const color = typeof l.color === 'string' && /^#[0-9a-f]{6}$/i.test(l.color) ? l.color.toLowerCase() : '#8b949e';
+    out.push({ name, color });
+    if (out.length === 8) break;
+  }
+  return out;
+}
+
+function renderTaskLabels(labels) {
+  if (!labels.length) return '';
+  const pills = labels.map(
+    (l) => `<span class="task-label" style="--label:${escapeHtml(l.color)}">${escapeHtml(l.name)}</span>`,
+  );
+  return `<div class="task-labels">${pills.join('')}</div>`;
+}
+
 function renderTaskCard(task) {
   const blockers = openBlockers(task);
   const isBlocked = blockers.length > 0;
@@ -5153,7 +5180,8 @@ function renderTaskCard(task) {
   const actualSessionId = task._taskDir || task.sessionId || currentSessionId || '';
   const isDim = task.metadata?.dim === true;
   const chips = taskChips(task);
-  const state = [task.status.replace('_', ' '), ...chips.map((c) => c.label)].join(', ');
+  const labels = taskLabels(task);
+  const state = [task.status.replace('_', ' '), ...chips.map((c) => c.label), ...labels.map((l) => l.name)].join(', ');
 
   return `
         <div
@@ -5175,6 +5203,7 @@ function renderTaskCard(task) {
             ${isBlocked ? `<span class="task-blocked" title="Blocked">waiting on ${blockers.map((id) => `#${escapeHtml(id)}`).join(' ')}</span>` : ''}
             ${task.owner ? renderOwnerBadge(task) : ''}
           </div>
+          ${renderTaskLabels(labels)}
           <div class="task-title">${escapeHtml(task.subject)}</div>
           ${task.status === 'in_progress' && task.activeForm ? `<div class="task-active">${escapeHtml(task.activeForm)}</div>` : ''}
           ${task.description ? `<div class="task-desc">${escapeHtml(task.description.split('\n')[0])}</div>` : ''}
@@ -7592,6 +7621,12 @@ async function showTaskDetail(taskId, sessionId = null) {
     isBlocked ? ['wait', 'Waiting on', blockers] : null,
     task.blocks?.length ? ['next', 'Unblocks', task.blocks] : null,
   ].filter(Boolean);
+  const labels = taskLabels(task);
+  const labelKey = `${actualSessionId}/${task.id}`;
+  if (labelDraft.key !== labelKey) labelDraft = { key: labelKey, name: '', color: LABEL_COLORS.red };
+  // renderKanban calls this again on every task change, which would drop a half-typed label.
+  const typing = document.activeElement;
+  const labelCaret = typing?.classList.contains('label-add-name') ? typing.selectionStart : null;
   detailContent.classList.toggle('blocked', isBlocked && task.status === 'pending');
   detailContent.innerHTML = `
         <div class="detail-section">
@@ -7608,6 +7643,8 @@ async function showTaskDetail(taskId, sessionId = null) {
           <div class="detail-label">Description${pencil}</div>
           <div class="detail-desc${escapeHtml(editable)}">${task.description ? renderMarkdown(task.description) : '<em style="color: var(--text-muted);">No description</em>'}</div>
         </div>
+
+        ${renderDetailLabels(labels, !isProjectView)}
 
         ${
           task.activeForm && task.status === 'in_progress'
@@ -7636,6 +7673,13 @@ async function showTaskDetail(taskId, sessionId = null) {
 
   for (const chip of detailContent.querySelectorAll('.detail-dep')) {
     chip.onclick = () => showTaskDetail(chip.dataset.depId, actualSessionId);
+  }
+
+  if (!isProjectView) wireLabelEditor(task, actualSessionId, labels);
+  if (labelCaret !== null) {
+    const input = detailContent.querySelector('.label-add-name');
+    input?.focus();
+    input?.setSelectionRange(labelCaret, labelCaret);
   }
 
   // Setup button handlers (read-only in project view)
@@ -7751,6 +7795,142 @@ async function saveTaskField(taskId, sessionId, field, value) {
     }
   } catch (error) {
     console.error('Failed to update task:', error);
+  }
+}
+
+// Preset label colors. Any #rrggbb is valid; the color input beside the swatches takes the rest.
+const LABEL_COLORS = {
+  red: '#e5484d',
+  orange: '#f76b15',
+  yellow: '#e2a336',
+  green: '#30a46c',
+  teal: '#12a594',
+  blue: '#3e8ee6',
+  purple: '#8e4ec6',
+  pink: '#d6409f',
+  gray: '#8b949e',
+};
+const MAX_TASK_LABELS = 8;
+
+// The label being typed in the detail panel, kept across the panel's re-renders. `key` names
+// the task it belongs to.
+let labelDraft = { key: '', name: '', color: LABEL_COLORS.red };
+
+const sameLabel = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+// Every label on the tasks in view, one per name, so a label made on one card can be put on
+// another with its color.
+function knownLabels() {
+  const known = [];
+  for (const t of currentTasks) {
+    for (const l of taskLabels(t)) {
+      if (!known.some((k) => sameLabel(k.name, l.name))) known.push(l);
+    }
+  }
+  return known.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function renderDetailLabels(labels, editable) {
+  if (!editable && !labels.length) return '';
+  const pill = (l, i) => {
+    const open = `<span class="task-label" style="--label:${escapeHtml(l.color)}">`;
+    if (!editable) return `${open}${escapeHtml(l.name)}</span>`;
+    return `${open}<button type="button" class="task-label-name" data-label-index="${i}" title="Change the color">${escapeHtml(l.name)}</button><button type="button" class="task-label-remove" data-label-index="${i}" aria-label="Remove label ${escapeHtml(l.name)}" title="Remove">&times;</button></span>`;
+  };
+  const list = labels.length ? labels.map(pill).join('') : '<em style="color: var(--text-muted);">No labels</em>';
+  if (!editable) {
+    return `<div class="detail-section"><div class="detail-label">Labels</div><div class="detail-labels">${list}</div></div>`;
+  }
+
+  const swatches = Object.entries(LABEL_COLORS)
+    .map(
+      ([name, color]) =>
+        `<button type="button" class="label-swatch" data-color="${escapeHtml(color)}" style="--label:${escapeHtml(color)}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}" aria-pressed="${color === labelDraft.color ? 'true' : 'false'}"></button>`,
+    )
+    .join('');
+  const others = knownLabels()
+    .filter((k) => !labels.some((l) => sameLabel(l.name, k.name)))
+    .slice(0, 12);
+  const reuse = others.length
+    ? `<div class="label-known"><span class="label-known-title">Add again</span>${others
+        .map(
+          (l) =>
+            `<button type="button" class="task-label label-known-item" style="--label:${escapeHtml(l.color)}" data-label-name="${escapeHtml(l.name)}" data-label-color="${escapeHtml(l.color)}">${escapeHtml(l.name)}</button>`,
+        )
+        .join('')}</div>`
+    : '';
+  return `
+        <div class="detail-section">
+          <div class="detail-label">Labels</div>
+          <div class="detail-labels">${list}</div>
+          <form class="label-add">
+            <input type="text" class="label-add-name" maxlength="32" placeholder="New label" aria-label="Label name" autocomplete="off" value="${escapeHtml(labelDraft.name)}">
+            <div class="label-swatches" role="group" aria-label="Label color">
+              ${swatches}
+              <input type="color" class="label-add-color" value="${escapeHtml(labelDraft.color)}" aria-label="Custom color" title="Custom color">
+            </div>
+            <button type="submit" class="edit-save">Add</button>
+          </form>
+          ${reuse}
+        </div>`;
+}
+
+// Each add, recolor or remove is saved at once, so the only state a re-render can lose is the
+// name being typed, and labelDraft keeps that.
+function wireLabelEditor(task, sessionId, labels) {
+  const form = detailContent.querySelector('.label-add');
+  if (!form) return;
+  const nameInput = form.querySelector('.label-add-name');
+  const colorInput = form.querySelector('.label-add-color');
+  const save = (next) => saveTaskField(task.id, sessionId, 'labels', next);
+  const full = () => {
+    if (labels.length < MAX_TASK_LABELS) return false;
+    showToast(`A task takes up to ${MAX_TASK_LABELS} labels`);
+    return true;
+  };
+  const setColor = (color) => {
+    labelDraft.color = color;
+    colorInput.value = color;
+    for (const b of form.querySelectorAll('.label-swatch')) {
+      b.setAttribute('aria-pressed', String(b.dataset.color === color));
+    }
+  };
+
+  nameInput.oninput = () => {
+    labelDraft.name = nameInput.value;
+    const known = knownLabels().find((k) => sameLabel(k.name, nameInput.value));
+    if (known) setColor(known.color);
+  };
+  colorInput.oninput = () => setColor(colorInput.value);
+  for (const b of form.querySelectorAll('.label-swatch')) b.onclick = () => setColor(b.dataset.color);
+
+  // A name the task already has changes that label's color instead of adding a second one.
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const label = { name: nameInput.value.trim(), color: labelDraft.color };
+    if (!label.name) return nameInput.focus();
+    const at = labels.findIndex((l) => sameLabel(l.name, label.name));
+    if (at < 0 && full()) return;
+    labelDraft.name = '';
+    await save(at < 0 ? [...labels, label] : labels.map((l, i) => (i === at ? label : l)));
+    detailContent.querySelector('.label-add-name')?.focus();
+  };
+
+  for (const b of detailContent.querySelectorAll('.task-label-name')) {
+    b.onclick = () => {
+      const l = labels[Number(b.dataset.labelIndex)];
+      nameInput.value = labelDraft.name = l.name;
+      setColor(l.color);
+      nameInput.focus();
+    };
+  }
+  for (const b of detailContent.querySelectorAll('.task-label-remove')) {
+    b.onclick = () => save(labels.filter((_, i) => i !== Number(b.dataset.labelIndex)));
+  }
+  for (const b of detailContent.querySelectorAll('.label-known-item')) {
+    b.onclick = () => {
+      if (!full()) save([...labels, { name: b.dataset.labelName, color: b.dataset.labelColor }]);
+    };
   }
 }
 

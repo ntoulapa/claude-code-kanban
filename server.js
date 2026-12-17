@@ -72,6 +72,7 @@ const { createUserGroupStore } = require('./lib/user-groups');
 const { createSessionPinStore } = require('./lib/session-pins');
 const { stampedJsonFile } = require('./lib/stamped-json-file');
 const { ownerLinks, moveRecipients } = require('./lib/owner-routing');
+const { sanitizeLabels } = require('./lib/task-labels');
 const { parseReviewSource, parseActionBody, formatActionMarkdown } = require('./lib/preview-action');
 const { createDispatchedStore, scanTranscripts, pruneSessionDirs, pruneContextStatus, pruneTaskMaps, retentionMs } = require('./lib/retention');
 const { freshRateLimits } = require('./lib/rate-limits');
@@ -3827,7 +3828,7 @@ app.post('/api/tasks/:sessionId', async (req, res) => {
   }
 });
 
-// API: Update task fields (subject, description)
+// API: Update task fields (subject, description, status, order, labels)
 app.put('/api/tasks/:sessionId/:taskId', async (req, res) => {
   try {
     const { sessionId, taskId } = req.params;
@@ -3840,6 +3841,10 @@ app.put('/api/tasks/:sessionId/:taskId', async (req, res) => {
       return res.status(404).json({ error: 'Task not found' });
     }
 
+    // Checked before the read, so a bad value changes nothing.
+    const labels = req.body.labels === undefined ? undefined : sanitizeLabels(req.body.labels);
+    if (labels === null) return res.status(400).json({ error: 'Invalid labels' });
+
     const task = JSON.parse(await fs.readFile(taskPath, 'utf8'));
     const prevStatus = task.status;
 
@@ -3850,6 +3855,12 @@ app.put('/api/tasks/:sessionId/:taskId', async (req, res) => {
     // no doorbell.
     if (typeof req.body.order === 'number' && Number.isFinite(req.body.order)) {
       task.metadata = { ...task.metadata, order: req.body.order };
+    }
+    // Labels are the user's own marks on a card, like its place: no doorbell. An empty list
+    // removes the field.
+    if (labels) {
+      task.metadata = { ...task.metadata, labels };
+      if (!labels.length) delete task.metadata.labels;
     }
 
     await writeTaskFile(taskPath, task);
