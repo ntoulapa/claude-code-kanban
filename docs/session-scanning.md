@@ -126,7 +126,10 @@ hasMessages && (
   || agentStatus.waitingForUser
   || pending > 0 || inProgress > 0   // pass 1 only (tasks dir exists)
 )
+|| (!meta.jsonlPath && (pending > 0 || inProgress > 0))   // pass 1 only: open tasks, transcript gone
 ```
+
+Pass 1 also keeps each task list's project (`lib/task-projects.js`): `remember` is one map lookup per task dir, and `flush` writes `task-projects.json` once after the loop, only when an entry changed. A task dir without a transcript gets its project from that map, so no transcript is read for it.
 
 `agentStatus.hasActive` (from `checkAgentStatus`) is set only by agents with `status: 'active'` — `idle` never counts, since an idle teammate can linger for hours after work ends and would pin the session in the active filter. Team sessions skip the freshness (`AGENT_TTL_MS`) check so long-running teammates stay visible; non-team agents must be fresh.
 

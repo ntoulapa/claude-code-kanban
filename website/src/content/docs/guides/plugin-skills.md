@@ -59,6 +59,8 @@ An idle session starts a turn at once. A busy session gets the prompt when its c
 
 Drag a card up or down in its column to change the order of the cards. A line shows where it lands. The order is stored with the task, and the session gets no command for it.
 
+Open a card to give it labels. Type a name, pick one of the colors or choose your own, and press Enter. A card takes up to 8 labels. Click a label's name to change its color, and the × to remove it. Labels that other cards in the list have appear under **Add again**, so one click puts the same label on this card. Labels are stored with the task, and the session gets no command for them.
+
 When you send [review comments](/claude-code-kanban/guides/review-comments/) on a file or the plan, the session gets this command, and Claude reads the review file and does what the comments ask:
 
 ```text

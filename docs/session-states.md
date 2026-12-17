@@ -45,12 +45,14 @@ On Windows the reply reaches claude only through the ConPTY that node-pty bundle
 
 ## Active filter
 
-A session is in the **Active** list when it has messages and at least one of these is true:
+A session is in the **Active** list when it has messages and at least one of these is true (open tasks are the exception: they count without a transcript too, see below):
 
 - open tasks: `pending > 0` or `inProgress > 0`, unless the task list is shared (`sharedTaskList`);
 - `hasActiveAgents`;
 - `hasWaitingForUser`;
 - `hasRecentActivity`.
+
+A session's own task list whose transcript is gone (`jsonlPath` is null) has no messages, but with open tasks it is still in the list: the tasks are work to do, and nothing else would show them under Active. Its project is the one the board remembered or the user assigned (`lib/task-projects.js`, `projectRemembered` on the session object). A list with no project does not pass the 24h project filter.
 
 The server applies this rule on `?filter=active` (`/api/sessions`), and the client applies it again in `getFilteredSessions`. On both sides, some sessions skip the rule:
 
